@@ -126,44 +126,72 @@ Write-Host "[4/5] running worker ($($backend): $Model, $Mode) in isolated profil
 
 function Quote-Arg([string]$s) { return '"' + ($s -replace '"', '\"') + '"' }
 
-$argLine = "-p $(Quote-Arg $Task) --model $Model --max-turns $MaxTurns"
-if ($Mode -eq 'start') { $argLine += ' --allowedTools Edit Write' }
+# the worker runs on the gateway: every model there has a daily token ceiling
+# and it runs out during a heavy day (429). The next model of the chain takes
+# the task - the snapshot is already built, only the worker is started again
+$chain = if ($backend -eq 'gateway') { Get-AIModelChain $Model } else { @($Model) }
+$usedModel = $Model
+$answer = ''
+$stderr = ''
+for ($i = 0; $i -lt $chain.Count; $i++) {
+    $try = $chain[$i]
+    $usedModel = $try
+    $argLine = "-p $(Quote-Arg $Task) --model $try --max-turns $MaxTurns"
+    if ($Mode -eq 'start') { $argLine += ' --allowedTools Edit Write' }
 
-$psi = New-Object System.Diagnostics.ProcessStartInfo
-$psi.FileName = $claudeExe
-$psi.Arguments = $argLine
-$psi.WorkingDirectory = $snap
-$psi.UseShellExecute = $false
-# stdin is redirected and closed right after start: claude -p reads a piped
-# stdin to EOF before working, and an inherited open pipe (background job,
-# a calling agent) would hang the worker until the timeout
-$psi.RedirectStandardInput = $true
-$psi.RedirectStandardOutput = $true
-$psi.RedirectStandardError = $true
-# explicit UTF-8: PS 5.1/.NET Framework would otherwise decode the pipes with
-# the console codepage and mangle non-ASCII answers
-$psi.StandardOutputEncoding = [Text.Encoding]::UTF8
-$psi.StandardErrorEncoding = [Text.Encoding]::UTF8
-$psi.EnvironmentVariables.Clear()
-foreach ($k in @('PATH', 'PATHEXT', 'TEMP', 'TMP', 'TMPDIR', 'SYSTEMROOT', 'COMSPEC', 'USERPROFILE', 'HOME')) {
-    $v = [Environment]::GetEnvironmentVariable($k)
-    if ($v) { $psi.EnvironmentVariables[$k] = $v }
-}
-$psi.EnvironmentVariables['LANG'] = 'en_US.UTF-8'
-$psi.EnvironmentVariables['CLAUDE_CONFIG_DIR'] = $profileDir
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $claudeExe
+    $psi.Arguments = $argLine
+    $psi.WorkingDirectory = $snap
+    $psi.UseShellExecute = $false
+    # stdin is redirected and closed right after start: claude -p reads a piped
+    # stdin to EOF before working, and an inherited open pipe (background job,
+    # a calling agent) would hang the worker until the timeout
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    # explicit UTF-8: PS 5.1/.NET Framework would otherwise decode the pipes with
+    # the console codepage and mangle non-ASCII answers
+    $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $psi.EnvironmentVariables.Clear()
+    foreach ($k in @('PATH', 'PATHEXT', 'TEMP', 'TMP', 'TMPDIR', 'SYSTEMROOT', 'COMSPEC', 'USERPROFILE', 'HOME')) {
+        $v = [Environment]::GetEnvironmentVariable($k)
+        if ($v) { $psi.EnvironmentVariables[$k] = $v }
+    }
+    $psi.EnvironmentVariables['LANG'] = 'en_US.UTF-8'
+    $psi.EnvironmentVariables['CLAUDE_CONFIG_DIR'] = $profileDir
 
-$p = [System.Diagnostics.Process]::Start($psi)
-$p.StandardInput.Close()
-# both pipes are read asynchronously: a full stdout pipe would block the
-# worker while WaitForExit waits for the worker - a deadlock on long answers
-$stdoutTask = $p.StandardOutput.ReadToEndAsync()
-$stderrTask = $p.StandardError.ReadToEndAsync()
-if (-not $p.WaitForExit($TimeoutSec * 1000)) {
-    Stop-AIProcessTree $p
-    Write-Error "timeout after ${TimeoutSec}s - worker killed, snapshot kept: $snap"
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $p.StandardInput.Close()
+    # both pipes are read asynchronously: a full stdout pipe would block the
+    # worker while WaitForExit waits for the worker - a deadlock on long answers
+    $stdoutTask = $p.StandardOutput.ReadToEndAsync()
+    $stderrTask = $p.StandardError.ReadToEndAsync()
+    if (-not $p.WaitForExit($TimeoutSec * 1000)) {
+        Stop-AIProcessTree $p
+        Write-Error "timeout after ${TimeoutSec}s - worker killed, snapshot kept: $snap"
+    }
+    $answer = $stdoutTask.Result
+    $stderr = $stderrTask.Result
+    $exitCode = $p.ExitCode
+
+    if ($exitCode -eq 0) { break }
+    # the model ran out of its daily ceiling - the worker dies on the first
+    # call, so the retry is cheap. Only the wording of a refused call counts:
+    # a bare number in the answer must not trigger a run of the whole chain
+    if ((Test-AIModelExhausted ($stderr + $answer)) -and ($i + 1) -lt $chain.Count) {
+        # a retry starts from the committed state: the worker may have
+        # already written files into the snapshot
+        if ($Mode -eq 'start') {
+            & git -C $snap reset --hard -q
+            & git -C $snap clean -fdq
+        }
+        Write-Host ("  gateway: {0} is rate-limited (429) - retrying with {1}" -f $try, $chain[$i + 1]) -ForegroundColor Yellow
+        continue
+    }
+    break
 }
-$answer = $stdoutTask.Result
-$stderr = $stderrTask.Result
 
 Write-Host '[5/5] result'
 Write-Host ('-' * 60)
@@ -181,8 +209,8 @@ else {
     Write-Host $answer
 }
 Write-Host ('-' * 60)
-if ($p.ExitCode -ne 0) {
-    Write-Host "claude exit code: $($p.ExitCode)" -ForegroundColor Red
+if ($exitCode -ne 0) {
+    Write-Host "claude exit code: $exitCode" -ForegroundColor Red
     $stderrHits = Find-HapySecrets $stderr
     if ($stderrHits) { Show-AIMaskedHits $stderrHits } else { Write-Host $stderr }
 }
@@ -198,8 +226,8 @@ if ($Mode -eq 'start') {
 Write-Host "snapshot: $snap (kept for inspection; delete when done)"
 $usageNote = "files=$(@($scanFiles).Count)"
 if ($answerHits) { $usageNote += ',answer-redacted' }
-if ($p.ExitCode -ne 0) { $usageNote += ",exit=$($p.ExitCode)" }
-Write-AIUsageLog $Mode $Model $backend $Task.Length -Note $usageNote
+if ($exitCode -ne 0) { $usageNote += ",exit=$exitCode" }
+Write-AIUsageLog $Mode $usedModel $backend $Task.Length -Note $usageNote
 # a failed worker must fail the command too - the caller is often an agent
 # that only sees the exit code
 if ($p.ExitCode -ne 0) { exit 1 }

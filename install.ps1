@@ -97,11 +97,42 @@ function Set-ModelPickerFromTemplate($j) {
 }
 $hapyVariant = Join-Path $claudeDir 'settings.hapy.json'
 $aliasAdded = $false
+$aliasMoved = $false
 $pickerReplaced = $false
 $gwUrl = ''
+# the alias values this template ships. A variant that still carries one of
+# the old ones was never hand-picked - it is ours - so it moves to the
+# current value; a value of the user's own is left alone.
+$migrate = @{
+    'ANTHROPIC_MODEL'                = @{ 'glm-5.3' = 'MiniMax-M3' }
+    'ANTHROPIC_DEFAULT_HAIKU_MODEL'  = @{ 'glm-5.3' = 'glm-4.5-air' }
+    'ANTHROPIC_DEFAULT_SONNET_MODEL' = @{ 'glm-5.3' = 'glm-5.2' }
+}
+$aliases = @{
+    ANTHROPIC_MODEL                = 'MiniMax-M3'
+    ANTHROPIC_DEFAULT_HAIKU_MODEL  = 'glm-4.5-air'
+    ANTHROPIC_DEFAULT_SONNET_MODEL = 'glm-5.2'
+    ANTHROPIC_DEFAULT_OPUS_MODEL   = 'grok-4.7'
+}
+function Set-AIGatewayEnvMigration($j) {
+    # moves the alias values this template shipped before to the current ones;
+    # $true when something changed
+    if (-not $j -or -not $j.env) { return $false }
+    $changed = $false
+    foreach ($key in $migrate.Keys) {
+        $prop = $j.env.PSObject.Properties[$key]
+        if (-not $prop) { continue }
+        $cur = [string]$prop.Value
+        if (-not $migrate[$key].ContainsKey($cur)) { continue }
+        $new = [string]$migrate[$key][$cur]
+        if ($new -eq $cur) { continue }
+        $j.env.$key = $new
+        $changed = $true
+    }
+    return $changed
+}
 if (Test-Path $hapyVariant) {
     $hj = Get-Content $hapyVariant -Raw -Encoding UTF8 | ConvertFrom-Json
-    $aliases = @{ ANTHROPIC_DEFAULT_SONNET_MODEL = 'glm-5.3'; ANTHROPIC_DEFAULT_OPUS_MODEL = 'grok-4.7' }
     if ($hj.env) {
         foreach ($k in $aliases.Keys) {
             if (-not $hj.env.PSObject.Properties[$k]) {
@@ -111,10 +142,12 @@ if (Test-Path $hapyVariant) {
         }
         $gwUrl = [string]$hj.env.ANTHROPIC_BASE_URL
     }
+    if (Set-AIGatewayEnvMigration $hj) { $aliasMoved = $true }
     $pickerReplaced = Set-ModelPickerFromTemplate $hj
-    if ($aliasAdded -or $pickerReplaced) {
+    if ($aliasAdded -or $aliasMoved -or $pickerReplaced) {
         [IO.File]::WriteAllText($hapyVariant, ($hj | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding $false))
-        if ($aliasAdded) { "added model alias remaps (sonnet -> glm-5.3, opus -> grok-4.7) to $hapyVariant" }
+        if ($aliasAdded) { "added model alias remaps (model -> MiniMax-M3, haiku -> glm-4.5-air, sonnet -> glm-5.2, opus -> grok-4.7) to $hapyVariant" }
+        if ($aliasMoved) { "model aliases in $hapyVariant moved to the current ones (the old glm-5.3 remaps were ours, not hand-picked)" }
         if ($pickerReplaced) { "model picker in $hapyVariant replaced with the repo's ($(@($tplPicker.options).Count) models)" }
     }
 }
@@ -157,9 +190,17 @@ if ($gwUrl -and ($gwUrl -notmatch '__HAPY_') -and (Test-Path $live)) {
     # same gateway: bring the list up to date (nothing printed when it
     # already is). Another one, or claude mode: not ours to touch
     if ($lj -and (Test-SameGateway $liveUrl $gwUrl)) {
+        $liveChanged = $false
         if (Set-ModelPickerFromTemplate $lj) {
-            [IO.File]::WriteAllText($live, ($lj | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding $false))
+            $liveChanged = $true
             "model picker in $live replaced with the repo's ($(@($tplPicker.options).Count) models)"
+        }
+        if (Set-AIGatewayEnvMigration $lj) {
+            $liveChanged = $true
+            "model aliases in $live moved to the current ones (haiku -> glm-4.5-air, sonnet -> glm-5.2, model -> MiniMax-M3)"
+        }
+        if ($liveChanged) {
+            [IO.File]::WriteAllText($live, ($lj | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding $false))
             "reload the VS Code window to see it"
         }
     }
@@ -170,7 +211,7 @@ if ($gwUrl -and ($gwUrl -notmatch '__HAPY_') -and (Test-Path $live)) {
         else { "live settings.json points at another gateway than the hapy variant: its model picker is left alone" }
     }
 }
-if ($aliasAdded) { "run 'ai-orch mode hapy' to refresh the live settings.json, then reload the VS Code window" }
+if ($aliasAdded -or $aliasMoved) { "run 'ai-orch mode hapy' to refresh the live settings.json, then reload the VS Code window" }
 # read gate: PreToolUse hook of the MAIN session that turns the first whole
 # Read of a long file into 'ai-orch ask'. Registered in both variants AND the
 # live file - ai-orch mode copies a variant over the live one, so a hook kept
@@ -202,6 +243,20 @@ foreach ($f in @((Join-Path $claudeDir 'settings.hapy.json'), (Join-Path $claude
 $glmDst = Join-Path $HomeDir '.claude-glm'
 New-Item -ItemType Directory -Force $glmDst | Out-Null
 Copy-UnlessConfigured (Join-Path $src 'profiles/glm/settings.json') (Join-Path $glmDst 'settings.json')
+# the worker profile keeps its configured copy, so the model it ships with
+# moves on its own: a worker starts with --model anyway, and this is what
+# its own calls fall back to
+$glmSettings = Join-Path $glmDst 'settings.json'
+if (Test-Path $glmSettings) {
+    $gj = Get-Content $glmSettings -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($gj -and $gj.env -and $gj.env.PSObject.Properties['ANTHROPIC_MODEL']) {
+        if ([string]$gj.env.ANTHROPIC_MODEL -eq 'glm-5.3') {
+            $gj.env.ANTHROPIC_MODEL = 'glm-5.2'
+            [IO.File]::WriteAllText($glmSettings, ($gj | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding $false))
+            "worker profile model moved to glm-5.2 in $glmSettings"
+        }
+    }
+}
 # profile template text; the path-guard hook runs under Windows PowerShell on
 # Windows and under pwsh 7 elsewhere
 function Get-ProfileTemplate([string]$name) {

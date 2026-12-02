@@ -2,16 +2,16 @@
   "env": {
     "ANTHROPIC_BASE_URL": "__HAPY_BASE_URL__",
     "ANTHROPIC_AUTH_TOKEN": "__HAPY_TOKEN__",
-    "ANTHROPIC_MODEL": "glm-5.3",
-    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "glm-5.3",
-    "ANTHROPIC_DEFAULT_SONNET_MODEL": "glm-5.3",
+    "ANTHROPIC_MODEL": "MiniMax-M3",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "glm-4.5-air",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "glm-5.2",
     "ANTHROPIC_DEFAULT_OPUS_MODEL": "grok-4.7"
   },
   "modelPicker": {
     "replaceBuiltInOptions": true,
     "options": [
       { "model": "glm-5.4", "label": "GLM 5.4" },
-      { "model": "glm-5.3", "label": "GLM 5.3", "description": "текущая основная модель" },
+      { "model": "glm-5.3", "label": "GLM 5.3", "description": "воркеры оркестратора" },
       { "model": "glm-5.3-flash", "label": "GLM 5.3 Flash", "description": "быстрая и дешёвая" },
       { "model": "glm-5.2", "label": "GLM 5.2" },
       { "model": "glm-5.1", "label": "GLM 5.1" },
@@ -27,7 +27,7 @@
       { "model": "k3-256k", "label": "K3 256K" },
       { "model": "k3", "label": "K3" },
       { "model": "kimi-for-coding", "label": "Kimi for Coding" },
-      { "model": "MiniMax-M3", "label": "MiniMax M3" },
+      { "model": "MiniMax-M3", "label": "MiniMax M3", "description": "основная модель сессии" },
       { "model": "MiniMax-M3.1-Flash", "label": "MiniMax M3.1 Flash" }
     ]
   }

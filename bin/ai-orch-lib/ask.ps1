@@ -59,10 +59,15 @@ if ($backend -eq 'gateway') {
     $r = Send-CCMessage -Model $Model -Prompt (Get-HapyPrompt 'digest') -Material $material `
         -TimeoutSec $TimeoutSec
 }
+# the model that served the call may differ from the requested one: the
+# gateway answers 429 when a daily ceiling is spent and the next model of
+# the chain takes the call
+$usedModel = $r.Model
+if (-not $usedModel) { $usedModel = $Model }
 if ($r.Usage -match '(\d+) in / (\d+) out') {
-    Write-AIUsageLog 'digest' $Model $backend $material.Length $Matches[1] $Matches[2]
+    Write-AIUsageLog 'digest' $usedModel $backend $material.Length $Matches[1] $Matches[2]
 } else {
-    Write-AIUsageLog 'digest' $Model $backend $material.Length -Note 'no-usage'
+    Write-AIUsageLog 'digest' $usedModel $backend $material.Length -Note 'no-usage'
 }
 Write-Output $r.Text
 Write-Output ''

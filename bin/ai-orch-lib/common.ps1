@@ -6,7 +6,7 @@
 
 # orchestrator version (bump on every released change; ai-orch update compares
 # this against the same line on GitHub)
-$script:OrchVersion = '1.8.2'
+$script:OrchVersion = '1.8.3'
 $script:OrchRepoRaw = 'https://raw.githubusercontent.com/S1mkin/ai-orchestrator/main/bin/ai-orch-lib/common.ps1'
 
 # pre-1.5 standalone commands: install.ps1 deletes them from ~/.claude/bin,
@@ -180,6 +180,82 @@ function Write-AIUsageLog {
     } catch { }
 }
 
+# models the gateway is asked to serve one after another when it refuses the
+# one it was given: every model on the gateway has a daily token ceiling and
+# it runs out during a heavy day (429 model_token_limit_exhausted). The
+# ceiling resets at midnight UTC, so the chain - not a manual edit - keeps
+# the pipeline alive. Override with AI_ORCH_MODEL_FALLBACKS (comma separated).
+$script:OrchModelFallbacks = @('glm-5.2', 'glm-5.4', 'glm-4.6', 'grok-4.7', 'MiniMax-M3.1-Flash')
+
+function Get-AIModelChain([string]$Primary) {
+    # the primary model first, the fallbacks after it, no repeats
+    $chain = @($Primary)
+    $extra = @($script:OrchModelFallbacks)
+    if ($env:AI_ORCH_MODEL_FALLBACKS) {
+        $extra = @($env:AI_ORCH_MODEL_FALLBACKS -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    }
+    foreach ($m in $extra) {
+        Assert-AIModelName $m
+        if ($chain -notcontains $m) { $chain += $m }
+    }
+    return $chain
+}
+
+function Test-AIModelExhausted([string]$Text) {
+    # the wording of a refused call: the daily ceiling of the model on the
+    # gateway is spent. Only a failed worker reaches this check, and a retry
+    # starts from the committed state - so a stray number in an answer costs
+    # one extra attempt, not a wrong result
+    if (-not $Text) { return $false }
+    return [bool]($Text -match '(?i)token_limit_exhausted|token limit exhausted|too many requests|rate[_ ]?limit|\b429\b')
+}
+
+function Get-HapyResponse {
+    # one POST /v1/messages. Returns the response on success, or a hashtable
+    # with the status and the body the gateway refused the call with
+    param(
+        [string]$Base,
+        [string]$Token,
+        [byte[]]$Body,
+        [int]$TimeoutSec
+    )
+    $req = [Net.HttpWebRequest]::Create("$Base/v1/messages")
+    $req.Method = 'POST'
+    $req.ContentType = 'application/json'
+    $req.Headers.Add('Authorization', "Bearer $Token")
+    $req.Headers.Add('anthropic-version', '2023-06-01')
+    $req.UserAgent = 'hapy-cli/1.0'
+    $req.Timeout = 120000
+    $req.ReadWriteTimeout = $TimeoutSec * 1000
+    $req.AllowReadStreamBuffering = $false
+    $req.ContentLength = $Body.Length
+    $rs = $req.GetRequestStream()
+    $rs.Write($Body, 0, $Body.Length)
+    $rs.Close()
+    try { return $req.GetResponse() }
+    catch {
+        # a failed GetResponse arrives as MethodInvocationException with the
+        # WebException (and the response with it) inside - the status code
+        # and the body the gateway refused with live down there
+        $status = 0
+        $detail = ''
+        $ex = $_.Exception
+        $resp = $null
+        while ($ex -and -not $resp) {
+            if ($ex.Response) { $resp = $ex.Response }
+            $ex = $ex.InnerException
+        }
+        if ($resp) {
+            try { $status = [int]$resp.StatusCode } catch {}
+            try {
+                $sr = New-Object IO.StreamReader($resp.GetResponseStream(), [Text.Encoding]::UTF8)
+                $detail = $sr.ReadToEnd()
+            } catch {}
+        }
+        return @{ Status = $status; Message = $_.Exception.Message; Detail = $detail }
+    }
+}
+
 function Send-HapyMessage {
     param(
         [string]$Model,
@@ -199,32 +275,24 @@ function Send-HapyMessage {
         stream      = $true
         messages    = @(@{ role = 'user'; content = ($Prompt + "`n`n---`n" + $Material) })
     }
-    $body = [Text.Encoding]::UTF8.GetBytes(($payload | ConvertTo-Json -Depth 5))
-
-    $req = [Net.HttpWebRequest]::Create("$($cfg.Base)/v1/messages")
-    $req.Method = 'POST'
-    $req.ContentType = 'application/json'
-    $req.Headers.Add('Authorization', "Bearer $($cfg.Token)")
-    $req.Headers.Add('anthropic-version', '2023-06-01')
-    $req.UserAgent = 'hapy-cli/1.0'
-    $req.Timeout = 120000
-    $req.ReadWriteTimeout = $TimeoutSec * 1000
-    $req.AllowReadStreamBuffering = $false
-    $req.ContentLength = $body.Length
-    $rs = $req.GetRequestStream()
-    $rs.Write($body, 0, $body.Length)
-    $rs.Close()
-
-    try { $resp = $req.GetResponse() }
-    catch {
-        $detail = ''
-        if ($_.Exception.Response) {
-            try {
-                $sr = New-Object IO.StreamReader($_.Exception.Response.GetResponseStream(), [Text.Encoding]::UTF8)
-                $detail = $sr.ReadToEnd()
-            } catch {}
+    # the model that served the call is not always the one that was asked for:
+    # the gateway answers 429 when the daily ceiling of a model is spent, and
+    # the next model of the chain takes the call
+    $chain = Get-AIModelChain $Model
+    $used = $Model
+    $resp = $null
+    for ($i = 0; $i -lt $chain.Count; $i++) {
+        $try = $chain[$i]
+        $payload.model = $try
+        $body = [Text.Encoding]::UTF8.GetBytes(($payload | ConvertTo-Json -Depth 5))
+        $r = Get-HapyResponse -Base $cfg.Base -Token $cfg.Token -Body $body -TimeoutSec $TimeoutSec
+        if ($r -is [Net.HttpWebResponse]) { $resp = $r; $used = $try; break }
+        if ($r.Status -eq 429 -and ($i + 1) -lt $chain.Count) {
+            Write-Host ("  gateway: {0} is rate-limited (429) - trying {1}" -f $try, $chain[$i + 1]) -ForegroundColor Yellow
+            continue
         }
-        Write-Error ("gateway error: {0}`n{1}" -f $_.Exception.Message, $detail)
+        # a terminating error: an empty answer must not look like a result
+        throw ("gateway error: {0}`n{1}" -f $r.Message, $r.Detail)
     }
 
     $reader = New-Object IO.StreamReader($resp.GetResponseStream(), [Text.Encoding]::UTF8)
@@ -239,7 +307,7 @@ function Send-HapyMessage {
         $line = $reader.ReadLine()
         if ($sw.Elapsed.TotalSeconds -ge $beatAt) {
             $phase = if ($sb.Length) { "writing the answer ($($sb.Length) chars)" } else { "thinking ($thinkChars chars of reasoning so far)" }
-            [Console]::Error.WriteLine("  ... $Model on the gateway: $([int]$sw.Elapsed.TotalSeconds)s, $phase")
+            [Console]::Error.WriteLine("  ... $used on the gateway: $([int]$sw.Elapsed.TotalSeconds)s, $phase")
             $beatAt += 60
         }
         if (-not $line.StartsWith('data:')) { continue }
@@ -276,21 +344,24 @@ function Send-HapyMessage {
         $why = if ($stop -eq 'max_tokens') {
             "the whole -MaxTokens $MaxTokens budget went to reasoning ($thinkChars chars) - re-run with a larger -MaxTokens"
         } else { "stop: $(if ($stop) { $stop } else { '?' }), reasoning $thinkChars chars - re-run, or use -Backend claude" }
-        Write-Error "EMPTY answer from the gateway ($Model, $([int]$sw.Elapsed.TotalSeconds)s): $why"
+        Write-Error "EMPTY answer from the gateway ($used, $([int]$sw.Elapsed.TotalSeconds)s): $why"
     }
     if ($stop -eq 'max_tokens') {
         # a cut answer looks complete to the reader - say it loudly
         Write-Warning "answer TRUNCATED at -MaxTokens $MaxTokens - re-run with a larger -MaxTokens"
     }
-    if ($served -and $served -ne $Model) {
-        Write-Warning "gateway served '$served', not the requested '$Model' - it remaps models on its side"
+    if ($served -and $served -ne $used) {
+        Write-Warning "gateway served '$served', not the requested '$used' - it remaps models on its side"
     }
     $gwHost = $cfg.Base
     try { $gwHost = ([Uri]$cfg.Base).Host } catch {}
-    $modelNote = if ($served -and $served -ne $Model) { "$Model (served: $served)" } else { $Model }
+    $modelNote = if ($served -and $served -ne $used) { "$used (served: $served)" } else { $used }
     $usage = '(gateway {0}: {1}; tokens as reported by the gateway, may be inaccurate: {2} in / {3} out, stop: {4})' -f `
         $gwHost, $modelNote, $inTok, $outTok, ($(if ($stop) { $stop } else { '?' }))
-    return @{ Text = $sb.ToString(); Usage = $usage }
+    # the model the gateway says it served - it may be a remap of the one that
+    # was asked for, and the log has to name the one that answered
+    $logModel = if ($served) { $served } else { $used }
+    return @{ Text = $sb.ToString(); Usage = $usage; Model = $logModel }
 }
 
 function Get-HapyPrompt([string]$Name) {
@@ -327,7 +398,9 @@ function Get-AIBackend([string]$Backend = 'auto') {
 }
 
 function Find-CCBinary {
-    $c = Get-Command claude -ErrorAction SilentlyContinue
+    # a .ps1/.cmd shim cannot be started as a process on Windows - only a real
+    # executable works, so a native binary comes first and the PATH shim last
+    $c = Get-Command claude.exe -ErrorAction SilentlyContinue
     if ($c) { return $c.Source }
     $ext = Get-ChildItem (Join-Path $HOME '.vscode/extensions') -Directory `
         -Filter 'anthropic.claude-code-*' -ErrorAction SilentlyContinue |
@@ -338,6 +411,13 @@ function Find-CCBinary {
             if (Test-Path $candidate) { return $candidate }
         }
     }
+    # the npm install keeps the binary next to the shims
+    if ($env:APPDATA) {
+        $npm = Join-Path $env:APPDATA 'npm/node_modules/@anthropic-ai/claude-code/bin/claude.exe'
+        if (Test-Path $npm) { return $npm }
+    }
+    $c = Get-Command claude -ErrorAction SilentlyContinue
+    if ($c) { return $c.Source }
     Write-Error 'claude CLI not found (PATH or VS Code extension)'
 }
 
@@ -422,7 +502,7 @@ function Send-CCMessage {
                 $p.ExitCode, $err, $outFile, $errFile)
         }
         Remove-Item $inFile, $outFile, $errFile -Force -ErrorAction SilentlyContinue
-        return @{ Text = $text.Trim(); Usage = "(native: $Model via claude -p, subscription quota)" }
+        return @{ Text = $text.Trim(); Usage = "(native: $Model via claude -p, subscription quota)"; Model = $Model }
     }
 
     # ------------------------------------------------ macOS / Linux (pwsh 7)
@@ -454,5 +534,5 @@ function Send-CCMessage {
         $err = (($errTask.Result -split "`n") | Select-Object -Last 5) -join ' '
         throw ("claude -p failed (exit {0}): {1}" -f $p.ExitCode, $err)
     }
-    return @{ Text = $outTask.Result.Trim(); Usage = "(native: $Model via claude -p, subscription quota)" }
+    return @{ Text = $outTask.Result.Trim(); Usage = "(native: $Model via claude -p, subscription quota)"; Model = $Model }
 }

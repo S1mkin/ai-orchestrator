@@ -79,6 +79,21 @@ if (Test-Path $liveF) {
     $raw = Get-Content $liveF -Raw -Encoding UTF8
     if ($raw -match 'ANTHROPIC_BASE_URL') { Info 'main session: gateway mode (ai-orch mode claude switches back)' }
     else { Info 'main session: built-in Claude mode' }
+    # which model answers what in the main session: the aliases decide it,
+    # and a model with a spent daily ceiling makes the session look broken
+    $lj = $null
+    try { $lj = $raw | ConvertFrom-Json } catch { Info 'live settings.json does not parse - the slots are not shown' }
+    if ($lj -and $lj.env -and $lj.env.ANTHROPIC_BASE_URL) {
+        $slotNames = @{ 'ANTHROPIC_MODEL' = 'model'; 'ANTHROPIC_DEFAULT_HAIKU_MODEL' = 'haiku'
+                        'ANTHROPIC_DEFAULT_SONNET_MODEL' = 'sonnet'; 'ANTHROPIC_DEFAULT_OPUS_MODEL' = 'opus' }
+        $slots = @()
+        foreach ($k in $slotNames.Keys) {
+            if ($lj.env.PSObject.Properties[$k]) { $slots += ($slotNames[$k] + '=' + [string]$lj.env.$k) }
+        }
+        $fb = @($script:OrchModelFallbacks)
+        if ($env:AI_ORCH_MODEL_FALLBACKS) { $fb = @($env:AI_ORCH_MODEL_FALLBACKS -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+        if ($slots.Count) { Info ('session slots: ' + (($slots | Sort-Object) -join ', ') + '; fallback chain: ' + ($fb -join ' -> ')) }
+    }
 }
 else { Info 'main session: no live settings.json yet' }
 # delegation rules make the main session use the workers at all; not a FAIL -
