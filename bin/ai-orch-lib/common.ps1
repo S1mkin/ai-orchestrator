@@ -6,7 +6,7 @@
 
 # orchestrator version (bump on every released change; ai-orch update compares
 # this against the same line on GitHub)
-$script:OrchVersion = '1.8.3'
+$script:OrchVersion = '1.8.4'
 $script:OrchRepoRaw = 'https://raw.githubusercontent.com/S1mkin/ai-orchestrator/main/bin/ai-orch-lib/common.ps1'
 
 # pre-1.5 standalone commands: install.ps1 deletes them from ~/.claude/bin,
@@ -201,13 +201,56 @@ function Get-AIModelChain([string]$Primary) {
     return $chain
 }
 
-function Test-AIModelExhausted([string]$Text) {
-    # the wording of a refused call: the daily ceiling of the model on the
-    # gateway is spent. Only a failed worker reaches this check, and a retry
-    # starts from the committed state - so a stray number in an answer costs
-    # one extra attempt, not a wrong result
+function Test-AIModelCeiling([string]$Text) {
+    # the gateway's wording for a spent daily ceiling of one model
     if (-not $Text) { return $false }
-    return [bool]($Text -match '(?i)token_limit_exhausted|token limit exhausted|too many requests|rate[_ ]?limit|\b429\b')
+    return [bool]($Text -match '(?i)token_limit_exhausted|token limit|model_token_limit|daily window')
+}
+
+function Test-AIRefusedModel([string]$Text) {
+    # the same, plus the short forms the CLI prints when it does not repeat
+    # the gateway's wording
+    if (Test-AIModelCeiling $Text) { return $true }
+    if (-not $Text) { return $false }
+    return [bool](($Text -match '(?i)\b429\b') -and ($Text -match '(?i)error|limit|refus|exhaust'))
+}
+
+function Get-AIRemainingSec([datetime]$Deadline) {
+    # seconds left until the deadline, 0 when it has passed - the whole
+    # chain shares one deadline, so the timeout of the command stays the
+    # timeout of the command
+    $left = [int][Math]::Floor(($Deadline - (Get-Date)).TotalSeconds)
+    if ($left -lt 0) { $left = 0 }
+    return $left
+}
+
+function Invoke-AIModelChain {
+    # walks the chain: $Call gets a model name and the seconds left and
+    # returns @{ Ok = $true; Result = ... } or
+    # @{ Ok = $false; Status = ...; Message = ...; Detail = ... }.
+    # A call refused because the daily ceiling of that model is spent moves
+    # to the next model - any other refusal ends the chain (a global rate
+    # limit would refuse every model in it)
+    param(
+        [string[]]$Chain,
+        [scriptblock]$Call,
+        [datetime]$Deadline
+    )
+    for ($i = 0; $i -lt $Chain.Count; $i++) {
+        $left = Get-AIRemainingSec $Deadline
+        if ($left -le 0) { return @{ Ok = $false; Kind = 'timeout'; Model = $Chain[$i] } }
+        $r = & $Call $Chain[$i] $left
+        if ($r.Ok) { return @{ Ok = $true; Model = $Chain[$i]; Result = $r.Result } }
+        $body = [string]$r.Detail
+        # an empty body leaves nothing to go by - the next model gets a try
+        $ceiling = (Test-AIModelCeiling $body) -or (-not $body)
+        if ($r.Status -eq 429 -and $ceiling -and ($i + 1) -lt $Chain.Count) {
+            Write-Host ("  gateway: {0} is rate-limited (429) - trying {1}" -f $Chain[$i], $Chain[$i + 1]) -ForegroundColor Yellow
+            continue
+        }
+        return @{ Ok = $false; Kind = 'gateway'; Model = $Chain[$i]; Error = $r }
+    }
+    return @{ Ok = $false; Kind = 'gateway'; Model = $Chain[0]; Error = $null }
 }
 
 function Get-HapyResponse {
@@ -279,21 +322,23 @@ function Send-HapyMessage {
     # the gateway answers 429 when the daily ceiling of a model is spent, and
     # the next model of the chain takes the call
     $chain = Get-AIModelChain $Model
-    $used = $Model
-    $resp = $null
-    for ($i = 0; $i -lt $chain.Count; $i++) {
-        $try = $chain[$i]
-        $payload.model = $try
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    $call = {
+        param([string]$Try, [int]$Left)
+        $payload.model = $Try
         $body = [Text.Encoding]::UTF8.GetBytes(($payload | ConvertTo-Json -Depth 5))
-        $r = Get-HapyResponse -Base $cfg.Base -Token $cfg.Token -Body $body -TimeoutSec $TimeoutSec
-        if ($r -is [Net.HttpWebResponse]) { $resp = $r; $used = $try; break }
-        if ($r.Status -eq 429 -and ($i + 1) -lt $chain.Count) {
-            Write-Host ("  gateway: {0} is rate-limited (429) - trying {1}" -f $try, $chain[$i + 1]) -ForegroundColor Yellow
-            continue
-        }
-        # a terminating error: an empty answer must not look like a result
-        throw ("gateway error: {0}`n{1}" -f $r.Message, $r.Detail)
+        $r = Get-HapyResponse -Base $cfg.Base -Token $cfg.Token -Body $body -TimeoutSec $Left
+        if ($r -is [Net.HttpWebResponse]) { return @{ Ok = $true; Result = $r } }
+        return @{ Ok = $false; Status = $r.Status; Message = $r.Message; Detail = $r.Detail }
     }
+    $walk = Invoke-AIModelChain -Chain $chain -Call $call -Deadline $deadline
+    if (-not $walk.Ok) {
+        # a terminating error: an empty answer must not look like a result
+        if ($walk.Kind -eq 'timeout') { throw "timeout after ${TimeoutSec}s - the gateway did not answer in time" }
+        throw ("gateway error: {0}`n{1}" -f $walk.Error.Message, $walk.Error.Detail)
+    }
+    $used = $walk.Model
+    $resp = $walk.Result
 
     $reader = New-Object IO.StreamReader($resp.GetResponseStream(), [Text.Encoding]::UTF8)
     $sb = New-Object Text.StringBuilder

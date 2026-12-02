@@ -90,8 +90,12 @@ if (Test-Path $liveF) {
         foreach ($k in $slotNames.Keys) {
             if ($lj.env.PSObject.Properties[$k]) { $slots += ($slotNames[$k] + '=' + [string]$lj.env.$k) }
         }
+        # the chain may be overridden in the env block of the live file - the
+        # terminal that runs the check usually does not carry it
         $fb = @($script:OrchModelFallbacks)
-        if ($env:AI_ORCH_MODEL_FALLBACKS) { $fb = @($env:AI_ORCH_MODEL_FALLBACKS -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+        $fbText = $env:AI_ORCH_MODEL_FALLBACKS
+        if ($lj.env.PSObject.Properties['AI_ORCH_MODEL_FALLBACKS']) { $fbText = [string]$lj.env.AI_ORCH_MODEL_FALLBACKS }
+        if ($fbText) { $fb = @($fbText -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
         if ($slots.Count) { Info ('session slots: ' + (($slots | Sort-Object) -join ', ') + '; fallback chain: ' + ($fb -join ' -> ')) }
     }
 }

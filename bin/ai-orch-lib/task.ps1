@@ -133,7 +133,11 @@ $chain = if ($backend -eq 'gateway') { Get-AIModelChain $Model } else { @($Model
 $usedModel = $Model
 $answer = ''
 $stderr = ''
+# one deadline for the whole chain: a retry does not buy a second budget
+$deadline = (Get-Date).AddSeconds($TimeoutSec)
 for ($i = 0; $i -lt $chain.Count; $i++) {
+    $left = Get-AIRemainingSec $deadline
+    if ($left -le 0) { Write-Error "timeout after ${TimeoutSec}s - worker killed, snapshot kept: $snap" }
     $try = $chain[$i]
     $usedModel = $try
     $argLine = "-p $(Quote-Arg $Task) --model $try --max-turns $MaxTurns"
@@ -168,7 +172,7 @@ for ($i = 0; $i -lt $chain.Count; $i++) {
     # worker while WaitForExit waits for the worker - a deadlock on long answers
     $stdoutTask = $p.StandardOutput.ReadToEndAsync()
     $stderrTask = $p.StandardError.ReadToEndAsync()
-    if (-not $p.WaitForExit($TimeoutSec * 1000)) {
+    if (-not $p.WaitForExit($left * 1000)) {
         Stop-AIProcessTree $p
         Write-Error "timeout after ${TimeoutSec}s - worker killed, snapshot kept: $snap"
     }
@@ -180,7 +184,7 @@ for ($i = 0; $i -lt $chain.Count; $i++) {
     # the model ran out of its daily ceiling - the worker dies on the first
     # call, so the retry is cheap. Only the wording of a refused call counts:
     # a bare number in the answer must not trigger a run of the whole chain
-    if ((Test-AIModelExhausted ($stderr + $answer)) -and ($i + 1) -lt $chain.Count) {
+    if ((Test-AIRefusedModel ($stderr + $answer)) -and ($i + 1) -lt $chain.Count) {
         # a retry starts from the committed state: the worker may have
         # already written files into the snapshot
         if ($Mode -eq 'start') {
