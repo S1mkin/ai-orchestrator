@@ -106,12 +106,12 @@ $gwUrl = ''
 $migrate = @{
     'ANTHROPIC_MODEL'                = @{ 'glm-5.3' = 'MiniMax-M3' }
     'ANTHROPIC_DEFAULT_HAIKU_MODEL'  = @{ 'glm-5.3' = 'glm-4.5-air' }
-    'ANTHROPIC_DEFAULT_SONNET_MODEL' = @{ 'glm-5.3' = 'glm-5.2' }
+    'ANTHROPIC_DEFAULT_SONNET_MODEL' = @{ 'glm-5.3' = 'glm-5.2'; 'glm-5.2' = 'MiniMax-M3' }
 }
 $aliases = @{
     ANTHROPIC_MODEL                = 'MiniMax-M3'
     ANTHROPIC_DEFAULT_HAIKU_MODEL  = 'glm-4.5-air'
-    ANTHROPIC_DEFAULT_SONNET_MODEL = 'glm-5.2'
+    ANTHROPIC_DEFAULT_SONNET_MODEL = 'MiniMax-M3'
     ANTHROPIC_DEFAULT_OPUS_MODEL   = 'grok-4.7'
 }
 function Set-AIGatewayEnvMigration($j) {
@@ -146,7 +146,7 @@ if (Test-Path $hapyVariant) {
     $pickerReplaced = Set-ModelPickerFromTemplate $hj
     if ($aliasAdded -or $aliasMoved -or $pickerReplaced) {
         [IO.File]::WriteAllText($hapyVariant, ($hj | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding $false))
-        if ($aliasAdded) { "added model alias remaps (model -> MiniMax-M3, haiku -> glm-4.5-air, sonnet -> glm-5.2, opus -> grok-4.7) to $hapyVariant" }
+        if ($aliasAdded) { "added model alias remaps (model -> MiniMax-M3, haiku -> glm-4.5-air, sonnet -> MiniMax-M3, opus -> grok-4.7) to $hapyVariant" }
         if ($aliasMoved) { "model aliases in $hapyVariant moved to the current ones (the old glm-5.3 remaps were ours, not hand-picked)" }
         if ($pickerReplaced) { "model picker in $hapyVariant replaced with the repo's ($(@($tplPicker.options).Count) models)" }
     }
@@ -197,7 +197,7 @@ if ($gwUrl -and ($gwUrl -notmatch '__HAPY_') -and (Test-Path $live)) {
         }
         if (Set-AIGatewayEnvMigration $lj) {
             $liveChanged = $true
-            "model aliases in $live moved to the current ones (haiku -> glm-4.5-air, sonnet -> glm-5.2, model -> MiniMax-M3)"
+            "model aliases in $live moved to the current ones (haiku -> glm-4.5-air, sonnet -> MiniMax-M3, model -> MiniMax-M3)"
         }
         if ($liveChanged) {
             [IO.File]::WriteAllText($live, ($lj | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding $false))
