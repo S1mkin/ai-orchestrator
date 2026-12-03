@@ -98,6 +98,7 @@ function Set-ModelPickerFromTemplate($j) {
 $hapyVariant = Join-Path $claudeDir 'settings.hapy.json'
 $aliasAdded = $false
 $aliasMoved = $false
+$envKeysAdded = @()
 $pickerReplaced = $false
 $gwUrl = ''
 # the alias values this template ships. A variant that still carries one of
@@ -106,7 +107,34 @@ $gwUrl = ''
 $migrate = @{
     'ANTHROPIC_MODEL'                = @{ 'glm-5.3' = 'MiniMax-M3' }
     'ANTHROPIC_DEFAULT_HAIKU_MODEL'  = @{ 'glm-5.3' = 'glm-4.5-air' }
-    'ANTHROPIC_DEFAULT_SONNET_MODEL' = @{ 'glm-5.3' = 'glm-5.2'; 'glm-5.2' = 'MiniMax-M3' }
+    # every old value maps straight to the current one: the migration makes
+    # one step per run, so a chain (glm-5.3 -> glm-5.2 -> ...) would stop
+    # halfway on a model this template no longer ships
+    'ANTHROPIC_DEFAULT_SONNET_MODEL' = @{ 'glm-5.3' = 'MiniMax-M3'; 'glm-5.2' = 'MiniMax-M3' }
+}
+# CLAUDE_CODE_* keys of the template keep non-Anthropic models (gpt-*) usable
+# behind the gateway - without them it answers 400. Copy-UnlessConfigured
+# keeps an existing variant as it is, so they are added where missing: in the
+# variant and in the live file on the same gateway. A value already there is
+# the user's and stays.
+$tplEnvKeys = [ordered]@{}
+$tplEnv = (Get-Content (Join-Path $src 'settings/settings.hapy.json') -Raw -Encoding UTF8 | ConvertFrom-Json).env
+if ($tplEnv) {
+    foreach ($p in $tplEnv.PSObject.Properties) {
+        if ($p.Name -like 'CLAUDE_CODE_*') { $tplEnvKeys[$p.Name] = [string]$p.Value }
+    }
+}
+function Add-AIGatewayEnvKeys($j) {
+    # returns the names of the keys it added
+    $added = @()
+    if (-not $j -or -not $j.env) { return $added }
+    foreach ($k in $tplEnvKeys.Keys) {
+        if (-not $j.env.PSObject.Properties[$k]) {
+            $j.env | Add-Member -NotePropertyName $k -NotePropertyValue $tplEnvKeys[$k]
+            $added += $k
+        }
+    }
+    return $added
 }
 $aliases = @{
     ANTHROPIC_MODEL                = 'MiniMax-M3'
@@ -143,11 +171,13 @@ if (Test-Path $hapyVariant) {
         $gwUrl = [string]$hj.env.ANTHROPIC_BASE_URL
     }
     if (Set-AIGatewayEnvMigration $hj) { $aliasMoved = $true }
+    $envKeysAdded = @(Add-AIGatewayEnvKeys $hj)
     $pickerReplaced = Set-ModelPickerFromTemplate $hj
-    if ($aliasAdded -or $aliasMoved -or $pickerReplaced) {
+    if ($aliasAdded -or $aliasMoved -or $envKeysAdded.Count -or $pickerReplaced) {
         [IO.File]::WriteAllText($hapyVariant, ($hj | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding $false))
         if ($aliasAdded) { "added model alias remaps (model -> MiniMax-M3, haiku -> glm-4.5-air, sonnet -> MiniMax-M3, opus -> grok-4.7) to $hapyVariant" }
-        if ($aliasMoved) { "model aliases in $hapyVariant moved to the current ones (the old glm-5.3 remaps were ours, not hand-picked)" }
+        if ($aliasMoved) { "model aliases in $hapyVariant moved to the current ones (the old remaps were ours, not hand-picked)" }
+        if ($envKeysAdded.Count) { "added $($envKeysAdded -join ', ') to $hapyVariant (gpt-* behind the gateway need them)" }
         if ($pickerReplaced) { "model picker in $hapyVariant replaced with the repo's ($(@($tplPicker.options).Count) models)" }
     }
 }
@@ -198,6 +228,11 @@ if ($gwUrl -and ($gwUrl -notmatch '__HAPY_') -and (Test-Path $live)) {
         if (Set-AIGatewayEnvMigration $lj) {
             $liveChanged = $true
             "model aliases in $live moved to the current ones (haiku -> glm-4.5-air, sonnet -> MiniMax-M3, model -> MiniMax-M3)"
+        }
+        $liveKeys = @(Add-AIGatewayEnvKeys $lj)
+        if ($liveKeys.Count) {
+            $liveChanged = $true
+            "added $($liveKeys -join ', ') to $live"
         }
         if ($liveChanged) {
             [IO.File]::WriteAllText($live, ($lj | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding $false))
