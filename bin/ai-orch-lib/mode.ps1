@@ -23,6 +23,21 @@ $ErrorActionPreference = 'Stop'
 $dir = Join-Path $HOME '.claude'
 $live = Join-Path $dir 'settings.json'
 
+# env keys 'mode -Project' owns: written by 'hapy -Project', removed by
+# 'claude -Project'. ANTHROPIC_* route the session through the gateway;
+# the two CLAUDE_CODE_* keys keep non-Anthropic models (gpt-*) usable behind
+# it - without them the gateway answers 400 on every request. One list for
+# both directions, so a switch back never strands a key in the project.
+$script:ManagedEnvPatterns = @('ANTHROPIC_*',
+    'CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS', 'CLAUDE_CODE_EFFORT_LEVEL')
+
+function Test-AIManagedEnvKey([string]$Name) {
+    foreach ($pat in $script:ManagedEnvPatterns) {
+        if ($Name -like $pat) { return $true }
+    }
+    return $false
+}
+
 if ($Mode -eq 'help' -or $Mode -eq '') {
     "Usage: ai-orch mode [hapy | claude | status] [-Project]"
     "  hapy    - gateway models (glm / grok / minimax)"
@@ -79,9 +94,9 @@ if ($Mode -eq 'hapy') {
     $hj = Get-Content (Join-Path $dir 'settings.hapy.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     $gwEnv = @{}
     foreach ($p in $hj.env.PSObject.Properties) {
-        if ($p.Name -like 'ANTHROPIC_*') { $gwEnv[$p.Name] = [string]$p.Value }
+        if (Test-AIManagedEnvKey $p.Name) { $gwEnv[$p.Name] = [string]$p.Value }
     }
-    if (-not $gwEnv.Count) {
+    if (-not @($gwEnv.Keys | Where-Object { $_ -like 'ANTHROPIC_*' }).Count) {
         Write-Error "no ANTHROPIC_* env in $(Join-Path $dir 'settings.hapy.json') - nothing to delegate to"
         exit 1
     }
@@ -116,8 +131,31 @@ if ($Mode -eq 'hapy') {
     }
     # only ANTHROPIC_* keys are managed: everything else the user (or the VS
     # Code extension) keeps in settings.local.json stays as it is
+    # only the managed keys are touched: everything else the user (or the VS
+    # Code extension) keeps in settings.local.json stays as it is
     foreach ($k in $gwEnv.Keys) {
         $j.env | Add-Member -NotePropertyName $k -NotePropertyValue $gwEnv[$k] -Force
+    }
+    # model rows that need behavesAs to work behind the gateway (gpt-*: the
+    # gateway rejects the role:"system" entries Claude Code sends for an
+    # unknown model id). The project picker ADDS rows to the global one - the
+    # template's replaceBuiltInOptions is deliberately not copied, or the
+    # project would lose every model the global picker lists. A row already
+    # present under the same model is the user's and stays as it is.
+    $tplRows = @($hj.modelPicker.options | Where-Object { $_.behavesAs })
+    if ($tplRows.Count) {
+        if (-not $j.PSObject.Properties['modelPicker']) {
+            $j | Add-Member -NotePropertyName modelPicker -NotePropertyValue ([pscustomobject]@{ options = @() })
+        }
+        if (-not $j.modelPicker.PSObject.Properties['options'] -or $null -eq $j.modelPicker.options) {
+            $j.modelPicker | Add-Member -NotePropertyName options -NotePropertyValue @() -Force
+        }
+        $have = @($j.modelPicker.options | ForEach-Object { [string]$_.model })
+        $rows = @($j.modelPicker.options)
+        foreach ($r in $tplRows) {
+            if ($have -notcontains [string]$r.model) { $rows += $r }
+        }
+        $j.modelPicker | Add-Member -NotePropertyName options -NotePropertyValue $rows -Force
     }
     [IO.File]::WriteAllText($sl, ($j | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding $false))
     # register the file, so set-token / set-gateway keep its token fresh
@@ -127,15 +165,39 @@ if ($Mode -eq 'hapy') {
     return
 }
 
-# mode claude -Project: drop the managed ANTHROPIC_* env set, keep unrelated
-# keys of settings.local.json (permissions etc.); delete the file when it
-# becomes empty
+# mode claude -Project: drop the managed env keys, keep unrelated keys of
+# settings.local.json (permissions etc.); delete the file when it becomes
+# empty
 if (Test-Path $sl) {
     $j = Get-Content $sl -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($j -and $j.PSObject.Properties['env'] -and @($j.env.PSObject.Properties).Count) {
-        $names = @($j.env.PSObject.Properties | Where-Object { $_.Name -like 'ANTHROPIC_*' } |
+    $names = @()
+    if ($j -and $j.PSObject.Properties['env']) {
+        $names = @($j.env.PSObject.Properties | Where-Object { Test-AIManagedEnvKey $_.Name } |
             ForEach-Object { $_.Name })
+    }
+    if ($names.Count) {
         foreach ($n in $names) { $j.env.PSObject.Properties.Remove($n) }
+        # the picker rows 'hapy -Project' added are its own too: remove the
+        # ones identical to the template's (a row the user edited or wrote
+        # themselves differs and stays), and drop an emptied picker
+        if ($j.PSObject.Properties['modelPicker'] -and $j.modelPicker -and
+            $j.modelPicker.PSObject.Properties['options'] -and $null -ne $j.modelPicker.options) {
+            $tplFile = Join-Path $dir 'settings.hapy.json'
+            if (Test-Path $tplFile) {
+                $hj2 = Get-Content $tplFile -Raw -Encoding UTF8 | ConvertFrom-Json
+                $tplJson = @($hj2.modelPicker.options | Where-Object { $_.behavesAs } |
+                    ForEach-Object { $_ | ConvertTo-Json -Depth 10 -Compress })
+                $kept = @($j.modelPicker.options | Where-Object {
+                    $tplJson -cnotcontains ($_ | ConvertTo-Json -Depth 10 -Compress)
+                })
+                if ($kept.Count -ne @($j.modelPicker.options).Count) {
+                    if ($kept.Count) {
+                        $j.modelPicker | Add-Member -NotePropertyName options -NotePropertyValue $kept -Force
+                    }
+                    else { $j.PSObject.Properties.Remove('modelPicker') }
+                }
+            }
+        }
         if (-not @($j.env.PSObject.Properties).Count) { $j.PSObject.Properties.Remove('env') }
         if (-not @($j.PSObject.Properties).Count) {
             Remove-Item $sl -Force
