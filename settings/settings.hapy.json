@@ -4,7 +4,7 @@
     "ANTHROPIC_AUTH_TOKEN": "__HAPY_TOKEN__",
     "ANTHROPIC_MODEL": "MiniMax-M3",
     "ANTHROPIC_DEFAULT_HAIKU_MODEL": "glm-4.5-air",
-    "ANTHROPIC_DEFAULT_SONNET_MODEL": "MiniMax-M3",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "glm-5.3",
     "ANTHROPIC_DEFAULT_OPUS_MODEL": "grok-4.7",
     "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
     "CLAUDE_CODE_EFFORT_LEVEL": "auto"
@@ -13,7 +13,7 @@
     "replaceBuiltInOptions": true,
     "options": [
       { "model": "glm-5.4", "label": "GLM 5.4" },
-      { "model": "glm-5.3", "label": "GLM 5.3", "description": "воркеры оркестратора" },
+      { "model": "glm-5.3", "label": "GLM 5.3", "description": "воркеры оркестратора, слот sonnet (классификатор auto mode)" },
       { "model": "glm-5.3-flash", "label": "GLM 5.3 Flash", "description": "быстрая и дешёвая" },
       { "model": "glm-5.2", "label": "GLM 5.2" },
       { "model": "glm-5.1", "label": "GLM 5.1" },

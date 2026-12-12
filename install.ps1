@@ -110,7 +110,7 @@ $migrate = @{
     # every old value maps straight to the current one: the migration makes
     # one step per run, so a chain (glm-5.3 -> glm-5.2 -> ...) would stop
     # halfway on a model this template no longer ships
-    'ANTHROPIC_DEFAULT_SONNET_MODEL' = @{ 'glm-5.3' = 'MiniMax-M3'; 'glm-5.2' = 'MiniMax-M3' }
+    'ANTHROPIC_DEFAULT_SONNET_MODEL' = @{ 'glm-5.2' = 'glm-5.3'; 'MiniMax-M3' = 'glm-5.3' }
 }
 # CLAUDE_CODE_* keys of the template keep non-Anthropic models (gpt-*) usable
 # behind the gateway - without them it answers 400. Copy-UnlessConfigured
@@ -139,7 +139,7 @@ function Add-AIGatewayEnvKeys($j) {
 $aliases = @{
     ANTHROPIC_MODEL                = 'MiniMax-M3'
     ANTHROPIC_DEFAULT_HAIKU_MODEL  = 'glm-4.5-air'
-    ANTHROPIC_DEFAULT_SONNET_MODEL = 'MiniMax-M3'
+    ANTHROPIC_DEFAULT_SONNET_MODEL = 'glm-5.3'
     ANTHROPIC_DEFAULT_OPUS_MODEL   = 'grok-4.7'
 }
 function Set-AIGatewayEnvMigration($j) {
@@ -175,7 +175,7 @@ if (Test-Path $hapyVariant) {
     $pickerReplaced = Set-ModelPickerFromTemplate $hj
     if ($aliasAdded -or $aliasMoved -or $envKeysAdded.Count -or $pickerReplaced) {
         [IO.File]::WriteAllText($hapyVariant, ($hj | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding $false))
-        if ($aliasAdded) { "added model alias remaps (model -> MiniMax-M3, haiku -> glm-4.5-air, sonnet -> MiniMax-M3, opus -> grok-4.7) to $hapyVariant" }
+        if ($aliasAdded) { "added model alias remaps (model -> MiniMax-M3, haiku -> glm-4.5-air, sonnet -> glm-5.3, opus -> grok-4.7) to $hapyVariant" }
         if ($aliasMoved) { "model aliases in $hapyVariant moved to the current ones (the old remaps were ours, not hand-picked)" }
         if ($envKeysAdded.Count) { "added $($envKeysAdded -join ', ') to $hapyVariant (gpt-* behind the gateway need them)" }
         if ($pickerReplaced) { "model picker in $hapyVariant replaced with the repo's ($(@($tplPicker.options).Count) models)" }
@@ -227,7 +227,7 @@ if ($gwUrl -and ($gwUrl -notmatch '__HAPY_') -and (Test-Path $live)) {
         }
         if (Set-AIGatewayEnvMigration $lj) {
             $liveChanged = $true
-            "model aliases in $live moved to the current ones (haiku -> glm-4.5-air, sonnet -> MiniMax-M3, model -> MiniMax-M3)"
+            "model aliases in $live moved to the current ones (haiku -> glm-4.5-air, sonnet -> glm-5.3, model -> MiniMax-M3)"
         }
         $liveKeys = @(Add-AIGatewayEnvKeys $lj)
         if ($liveKeys.Count) {
