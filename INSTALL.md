@@ -129,7 +129,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\name\ai-orchestrato
   только так: `pwsh ~/.claude/bin/ai-orch.ps1 …`).
 - Основная сессия Claude Code не переключалась: чтобы вести и её через шлюз —
   `ai-orch mode hapy` + Reload Window (необязательно, глобально); для одного
-  проекта — `ai-orch mode hapy -Project` из его каталога.
+  проекта — `ai-orch mode hapy -Project` из его каталога, а наоборот —
+  держать проект на встроенных моделях Claude при шлюзе в остальной машине —
+  `ai-orch mode claude -Project` (снять — `ai-orch mode auto -Project`;
+  для нативного режима нужен живой подписочный логин: `claude` → `/login`,
+  проверка `/status`).
 - Установщик вписал правила делегирования в `~/.claude/CLAUDE.md`: основная
   сессия теперь сама отправляет рутину (большие файлы, разведку, черновики
   правок, ревью) в воркеры `ai-orch`. Проверка: строка `delegation rules`

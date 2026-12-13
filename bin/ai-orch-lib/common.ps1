@@ -6,7 +6,7 @@
 
 # orchestrator version (bump on every released change; ai-orch update compares
 # this against the same line on GitHub)
-$script:OrchVersion = '1.8.10'
+$script:OrchVersion = '1.8.12'
 $script:OrchRepoRaw = 'https://raw.githubusercontent.com/S1mkin/ai-orchestrator/main/bin/ai-orch-lib/common.ps1'
 
 # pre-1.5 standalone commands: install.ps1 deletes them from ~/.claude/bin,
@@ -442,6 +442,19 @@ function Get-AIBackend([string]$Backend = 'auto') {
     return 'claude'
 }
 
+# env keys 'mode' owns: gateway routing plus the two gateway workarounds.
+# mode.ps1 writes/removes them per project; Send-CCMessage strips them from
+# a native worker so a gateway-mode calling session cannot leak them in.
+$script:ManagedEnvPatterns = @('ANTHROPIC_*',
+    'CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS', 'CLAUDE_CODE_EFFORT_LEVEL')
+
+function Test-AIManagedEnvKey([string]$Name) {
+    foreach ($pat in $script:ManagedEnvPatterns) {
+        if ($Name -like $pat) { return $true }
+    }
+    return $false
+}
+
 function Find-CCBinary {
     # a .ps1/.cmd shim cannot be started as a process on Windows - only a real
     # executable works, so a native binary comes first and the PATH shim last
@@ -525,9 +538,8 @@ function Send-CCMessage {
         $psi.WorkingDirectory = $env:TEMP
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
-        foreach ($k in @('ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_MODEL',
-                         'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'ANTHROPIC_API_KEY')) {
-            $psi.EnvironmentVariables.Remove($k)
+        foreach ($k in @($psi.EnvironmentVariables.Keys)) {
+            if (Test-AIManagedEnvKey $k) { $psi.EnvironmentVariables.Remove($k) }
         }
         $psi.EnvironmentVariables['CLAUDE_CONFIG_DIR'] = $prof
 
@@ -561,9 +573,8 @@ function Send-CCMessage {
     $psi.RedirectStandardInput = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
-    foreach ($k in @('ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_MODEL',
-                     'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'ANTHROPIC_API_KEY')) {
-        $psi.EnvironmentVariables.Remove($k)
+    foreach ($k in @($psi.EnvironmentVariables.Keys)) {
+        if (Test-AIManagedEnvKey $k) { $psi.EnvironmentVariables.Remove($k) }
     }
     $psi.EnvironmentVariables['CLAUDE_CONFIG_DIR'] = $prof
     $p = [System.Diagnostics.Process]::Start($psi)

@@ -2,18 +2,27 @@
 # built-in Anthropic models.
 #   global : swap ~/.claude/settings.json with a prepared variant
 #            (settings.hapy.json / settings.claude.json)
-#   project: -Project writes/clears the gateway env in
-#            <git-root>/.claude/settings.local.json, which overrides the
-#            global mode for that one project (routine projects on the
-#            gateway, complex ones on Claude). The gateway token then lives
-#            in the work tree, so the file must be git-ignored: the command
-#            adds the ignore line itself and refuses to write when it cannot.
-#            'claude -Project' removes the override; the project follows the
-#            global mode again.
+#   project: -Project writes/clears a per-project override in
+#            <git-root>/.claude/settings.local.json, which wins over the
+#            global mode for that one project (settings precedence is
+#            per env variable: project local beats user):
+#            hapy   - gateway env; the token then lives in the work tree,
+#                    so the file must be git-ignored: the command adds the
+#                    ignore line itself and refuses to write when it cannot.
+#            claude - pin built-in Claude models while the machine stays on
+#                    the gateway: managed env keys get per-key replacements
+#                    (empty string = unset for endpoint/auth/flags, real
+#                    model ids for ANTHROPIC_MODEL / DEFAULT_* slots; the
+#                    API rejects aliases like 'default'). No secret inside,
+#                    so the file is deliberately NOT registered in the
+#                    override registry (set-token must not touch it). Needs
+#                    a live claude.ai login.
+#            auto   - drop the override; the project follows the global
+#                    mode again.
 # After switching, reload the VS Code window (env is read at startup).
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('hapy', 'claude', 'status', 'help')]
+    [ValidateSet('hapy', 'claude', 'auto', 'status', 'help')]
     [string]$Mode = 'status',
     [switch]$Project
 )
@@ -23,28 +32,36 @@ $ErrorActionPreference = 'Stop'
 $dir = Join-Path $HOME '.claude'
 $live = Join-Path $dir 'settings.json'
 
-# env keys 'mode -Project' owns: written by 'hapy -Project', removed by
-# 'claude -Project'. ANTHROPIC_* route the session through the gateway;
-# the two CLAUDE_CODE_* keys keep non-Anthropic models (gpt-*) usable behind
-# it - without them the gateway answers 400 on every request. One list for
-# both directions, so a switch back never strands a key in the project.
-$script:ManagedEnvPatterns = @('ANTHROPIC_*',
-    'CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS', 'CLAUDE_CODE_EFFORT_LEVEL')
+# (managed env patterns and Test-AIManagedEnvKey live in common.ps1: they
+# are shared with Send-CCMessage, which strips the same keys from native
+# workers)
 
-function Test-AIManagedEnvKey([string]$Name) {
-    foreach ($pat in $script:ManagedEnvPatterns) {
-        if ($Name -like $pat) { return $true }
-    }
-    return $false
+# model ids 'claude -Project' writes per env key. Aliases ('default',
+# 'sonnet'...) are documented for the model key, but ANTHROPIC_MODEL is sent
+# to the API verbatim, where aliases 404 - real ids only. Refresh these when
+# the default Claude generation moves on.
+$script:NativeSlots = @{
+    'ANTHROPIC_MODEL'                = 'claude-opus-5-5'
+    'ANTHROPIC_DEFAULT_HAIKU_MODEL'  = 'claude-haiku-5-5'
+    'ANTHROPIC_DEFAULT_SONNET_MODEL' = 'claude-sonnet-5-5'
+    'ANTHROPIC_DEFAULT_OPUS_MODEL'   = 'claude-opus-5-5'
+}
+# subscriptions without Opus (or a new generation out) can pin another id:
+# AI_ORCH_NATIVE_MODEL replaces the main model (and the 'model' key)
+if ($env:AI_ORCH_NATIVE_MODEL) {
+    $script:NativeSlots['ANTHROPIC_MODEL'] = $env:AI_ORCH_NATIVE_MODEL
 }
 
 if ($Mode -eq 'help' -or $Mode -eq '') {
-    "Usage: ai-orch mode [hapy | claude | status] [-Project]"
+    "Usage: ai-orch mode [hapy | claude | auto | status] [-Project]"
     "  hapy    - gateway models (glm / grok / minimax)"
     "  claude  - built-in Claude models (needs claude.ai login)"
+    "  auto    - drop the project override, follow the global mode (-Project only)"
     "  status  - show the current mode (+ project override, if any)"
     "  -Project - apply to ONE project (.claude/settings.local.json in its"
-    "             git root) instead of the whole machine"
+    "             git root) instead of the whole machine: hapy pins the"
+    "             gateway, claude pins built-in Claude models, auto drops"
+    "             the override"
     "reload VS Code window to apply: Ctrl+Shift+P -> 'Reload Window'"
     return
 }
@@ -56,14 +73,31 @@ if ($Mode -eq 'status') {
     $root = Get-AIRepoRoot
     if ($root) {
         $sl = Join-Path $root '.claude/settings.local.json'
-        if ((Test-Path $sl) -and ((Get-Content $sl -Raw -Encoding UTF8) -match 'ANTHROPIC_BASE_URL')) {
-            "project override: hapy ($root)"
+        if (Test-Path $sl) {
+            $pj = $null
+            $parsed = $true
+            try { $pj = Get-Content $sl -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $parsed = $false }
+            if (-not $parsed) { "project override: unreadable .claude/settings.local.json ($root)" }
+            elseif ($pj -and $pj.PSObject.Properties['env'] -and
+                $pj.env.PSObject.Properties['ANTHROPIC_BASE_URL']) {
+                if ([string]$pj.env.ANTHROPIC_BASE_URL) { "project override: hapy ($root)" }
+                else { "project override: claude ($root)" }
+            }
+            elseif ($pj -and $pj.PSObject.Properties['env'] -and
+                @($pj.env.PSObject.Properties | Where-Object { Test-AIManagedEnvKey $_.Name }).Count) {
+                # no BASE_URL key, but managed keys are neutralized all the same
+                "project override: claude ($root)"
+            }
         }
     }
     return
 }
 
 if (-not $Project) {
+    if ($Mode -eq 'auto') {
+        Write-Error "auto is project-level: run 'ai-orch mode auto -Project' inside a repo"
+        exit 1
+    }
     $variant = Join-Path $dir "settings.$Mode.json"
     if (-not (Test-Path $variant)) {
         Write-Error "Variant file not found: $variant"
@@ -165,11 +199,82 @@ if ($Mode -eq 'hapy') {
     return
 }
 
-# mode claude -Project: drop the managed env keys, keep unrelated keys of
-# settings.local.json (permissions etc.); delete the file when it becomes
-# empty
+# mode claude -Project: pin this one project to built-in Claude models
+# while the machine stays on the gateway. Project local settings beat user
+# settings per env variable, so every managed key the global mode sets gets
+# a replacement here: empty string = unset (endpoint, token, flags - works
+# as unset for provider selection and verified live), a real model id where
+# the key names a model. The file carries no secret: it is removed from the
+# override registry on purpose, because set-token would rewrite the empty
+# ANTHROPIC_AUTH_TOKEN key with the real gateway token (a project switched
+# from 'hapy -Project' still carries the registry entry - drop it).
+if ($Mode -eq 'claude') {
+    $lj = $null
+    if (Test-Path $live) {
+        try { $lj = Get-Content $live -Raw -Encoding UTF8 | ConvertFrom-Json }
+        catch { Write-Error "unreadable $live - fix it first: $($_.Exception.Message)"; exit 1 }
+    }
+    $gwKeys = @()
+    if ($lj -and $lj.PSObject.Properties['env']) {
+        $gwKeys = @($lj.env.PSObject.Properties | Where-Object { Test-AIManagedEnvKey $_.Name } |
+            ForEach-Object { $_.Name })
+    }
+    if (-not $gwKeys.Count) {
+        # global mode is claude. The only thing left to do is drop a leftover
+        # hapy override so the project follows global - the auto block below
+        # does exactly that; without an override there is nothing to change
+        $leftover = $false
+        if (Test-Path $sl) {
+            $pj2 = $null
+            try { $pj2 = Get-Content $sl -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $pj2 = $null }
+            if ($pj2 -and $pj2.PSObject.Properties['env'] -and
+                @($pj2.env.PSObject.Properties | Where-Object { Test-AIManagedEnvKey $_.Name }).Count) {
+                $leftover = $true
+            }
+        }
+        if (-not $leftover) {
+            "global mode is already claude: nothing to override in $root"
+            return
+        }
+    }
+    else {
+        $j = $null
+        if (Test-Path $sl) {
+            try { $j = Get-Content $sl -Raw -Encoding UTF8 | ConvertFrom-Json }
+            catch { Write-Error "unreadable $sl - fix or delete it first: $($_.Exception.Message)"; exit 1 }
+        }
+        if (-not $j) { $j = [pscustomobject]@{} }
+        if (-not $j.PSObject.Properties['env']) {
+            $j | Add-Member -NotePropertyName env -NotePropertyValue ([pscustomobject]@{})
+        }
+        foreach ($k in $gwKeys) {
+            $v = if ($script:NativeSlots.ContainsKey($k)) { $script:NativeSlots[$k] } else { '' }
+            $j.env | Add-Member -NotePropertyName $k -NotePropertyValue $v -Force
+        }
+        # ANTHROPIC_MODEL outranks the 'model' key, but pin it too: it documents
+        # the intent and holds when the env block is not applied yet
+        $j | Add-Member -NotePropertyName model -NotePropertyValue $script:NativeSlots['ANTHROPIC_MODEL'] -Force
+        New-Item -ItemType Directory -Force $slDir | Out-Null
+        [IO.File]::WriteAllText($sl, ($j | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding $false))
+        Remove-AIProjectOverride $sl
+        "project override set: claude ($root)"
+        "reload VS Code window to apply: Ctrl+Shift+P -> 'Reload Window'"
+        "note: the model picker is user-level - gateway rows stay listed in this"
+        "project; new sessions start on the model key above"
+        "note: claude.ai connectors are disabled in this project while an auth"
+        "env key (even an empty one) is present - code work is not affected"
+        return
+    }
+}
+
+# mode auto -Project: drop any project override (this is what 'claude
+# -Project' did before v1.8.12). Managed env keys go, unrelated keys of
+# settings.local.json (permissions etc.) stay; delete the file when it
+# becomes empty
 if (Test-Path $sl) {
-    $j = Get-Content $sl -Raw -Encoding UTF8 | ConvertFrom-Json
+    $j = $null
+    try { $j = Get-Content $sl -Raw -Encoding UTF8 | ConvertFrom-Json }
+    catch { Write-Error "unreadable $sl - fix or delete it first: $($_.Exception.Message)"; exit 1 }
     $names = @()
     if ($j -and $j.PSObject.Properties['env']) {
         $names = @($j.env.PSObject.Properties | Where-Object { Test-AIManagedEnvKey $_.Name } |
@@ -177,6 +282,12 @@ if (Test-Path $sl) {
     }
     if ($names.Count) {
         foreach ($n in $names) { $j.env.PSObject.Properties.Remove($n) }
+        # the model key 'claude -Project' wrote goes too - but only while it
+        # still holds our value; a model the user set themselves stays
+        if ($j.PSObject.Properties['model'] -and
+            [string]$j.model -eq $script:NativeSlots['ANTHROPIC_MODEL']) {
+            $j.PSObject.Properties.Remove('model')
+        }
         # the picker rows 'hapy -Project' added are its own too: remove the
         # ones identical to the template's (a row the user edited or wrote
         # themselves differs and stays), and drop an emptied picker

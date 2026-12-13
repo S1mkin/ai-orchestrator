@@ -30,9 +30,7 @@
       "Bash(rsync *)",
       "Bash(docker *)",
       "Edit(**/CLAUDE.md)",
-      "Write(**/CLAUDE.md)",
-      "Edit(**/AGENTS.md)",
-      "Write(**/AGENTS.md)"
+      "Edit(**/AGENTS.md)"
     ]
   },
   "hooks": {
