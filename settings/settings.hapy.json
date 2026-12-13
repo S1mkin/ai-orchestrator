@@ -30,7 +30,10 @@
       { "model": "k3", "label": "K3" },
       { "model": "kimi-for-coding", "label": "Kimi for Coding" },
       { "model": "MiniMax-M3", "label": "MiniMax M3" },
-      { "model": "MiniMax-M3.1-Flash", "label": "MiniMax M3.1 Flash" }
+      { "model": "MiniMax-M3.1-Flash", "label": "MiniMax M3.1 Flash" },
+      { "model": "claude-opus-5-5", "label": "Claude Opus 5.5", "description": "нативные проекты (mode claude -Project); в шлюзовых чатах не работает" },
+      { "model": "claude-sonnet-5-5", "label": "Claude Sonnet 5.5", "description": "нативные проекты (mode claude -Project); в шлюзовых чатах не работает" },
+      { "model": "claude-haiku-5-5", "label": "Claude Haiku 5.5", "description": "нативные проекты (mode claude -Project); в шлюзовых чатах не работает" }
     ]
   }
 }
