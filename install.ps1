@@ -98,6 +98,7 @@ function Set-ModelPickerFromTemplate($j) {
 $hapyVariant = Join-Path $claudeDir 'settings.hapy.json'
 $aliasAdded = $false
 $aliasMoved = $false
+$mainModelMoved = $false
 $envKeysAdded = @()
 $pickerReplaced = $false
 $gwUrl = ''
@@ -105,7 +106,6 @@ $gwUrl = ''
 # the old ones was never hand-picked - it is ours - so it moves to the
 # current value; a value of the user's own is left alone.
 $migrate = @{
-    'ANTHROPIC_MODEL'                = @{ 'MiniMax-M3' = 'glm-5.3' }
     'ANTHROPIC_DEFAULT_HAIKU_MODEL'  = @{ 'glm-5.3' = 'glm-4.5-air' }
     # every old value maps straight to the current one: the migration makes
     # one step per run, so a chain (glm-5.3 -> glm-5.2 -> ...) would stop
@@ -137,10 +137,40 @@ function Add-AIGatewayEnvKeys($j) {
     return $added
 }
 $aliases = @{
-    ANTHROPIC_MODEL                = 'glm-5.3'
     ANTHROPIC_DEFAULT_HAIKU_MODEL  = 'glm-4.5-air'
     ANTHROPIC_DEFAULT_SONNET_MODEL = 'glm-5.3'
     ANTHROPIC_DEFAULT_OPUS_MODEL   = 'grok-4.7'
+}
+# The main model is the top-level 'model' key, not the ANTHROPIC_MODEL env
+# key: the env pin re-applied on every session start and silences a
+# mid-session /model switch (anthropics/claude-code#66100) - a chat whose
+# model hit its daily ceiling stayed on it until a new session. The key is
+# what the picker itself writes ('Enter' saves the choice as the default,
+# 's' keeps it for the session), and /model beats it within a session, so
+# the switch applies to the next request at once. One-time migration: the
+# env value moves to the key - a value this template shipped before
+# (MiniMax-M3) moves to the current one, anything else moves as is. A
+# 'model' key already present is a picker-saved choice and stays. The value
+# is not validated on purpose: whatever the env pin selected was already
+# the main model - the move changes the pin, not the choice.
+$oldMainModels = @{ 'MiniMax-M3' = 'glm-5.3' }
+function Move-AIMainModel($j) {
+    # returns $true when something changed
+    if (-not $j) { return $false }
+    $changed = $false
+    $cur = ''
+    if ($j.env -and $j.env.PSObject.Properties['ANTHROPIC_MODEL']) {
+        $cur = [string]$j.env.ANTHROPIC_MODEL
+        $j.env.PSObject.Properties.Remove('ANTHROPIC_MODEL')
+        if ($oldMainModels.ContainsKey($cur)) { $cur = [string]$oldMainModels[$cur] }
+        $changed = $true
+    }
+    if (-not $j.PSObject.Properties['model']) {
+        if (-not $cur) { $cur = 'glm-5.3' }
+        $j | Add-Member -NotePropertyName model -NotePropertyValue $cur
+        $changed = $true
+    }
+    return $changed
 }
 function Set-AIGatewayEnvMigration($j) {
     # moves the alias values this template shipped before to the current ones;
@@ -171,12 +201,14 @@ if (Test-Path $hapyVariant) {
         $gwUrl = [string]$hj.env.ANTHROPIC_BASE_URL
     }
     if (Set-AIGatewayEnvMigration $hj) { $aliasMoved = $true }
+    $mainModelMoved = Move-AIMainModel $hj
     $envKeysAdded = @(Add-AIGatewayEnvKeys $hj)
     $pickerReplaced = Set-ModelPickerFromTemplate $hj
-    if ($aliasAdded -or $aliasMoved -or $envKeysAdded.Count -or $pickerReplaced) {
+    if ($aliasAdded -or $aliasMoved -or $mainModelMoved -or $envKeysAdded.Count -or $pickerReplaced) {
         [IO.File]::WriteAllText($hapyVariant, ($hj | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding $false))
-        if ($aliasAdded) { "added model alias remaps (model -> glm-5.3, haiku -> glm-4.5-air, sonnet -> glm-5.3, opus -> grok-4.7) to $hapyVariant" }
+        if ($aliasAdded) { "added model alias remaps (haiku -> glm-4.5-air, sonnet -> glm-5.3, opus -> grok-4.7) to $hapyVariant" }
         if ($aliasMoved) { "model aliases in $hapyVariant moved to the current ones (the old remaps were ours, not hand-picked)" }
+        if ($mainModelMoved) { "main model of $hapyVariant moved from env ANTHROPIC_MODEL to the top-level 'model' key (the env pin silenced a mid-session /model switch)" }
         if ($envKeysAdded.Count) { "added $($envKeysAdded -join ', ') to $hapyVariant (gpt-* behind the gateway need them)" }
         if ($pickerReplaced) { "model picker in $hapyVariant replaced with the repo's ($(@($tplPicker.options).Count) models)" }
     }
@@ -227,7 +259,11 @@ if ($gwUrl -and ($gwUrl -notmatch '__HAPY_') -and (Test-Path $live)) {
         }
         if (Set-AIGatewayEnvMigration $lj) {
             $liveChanged = $true
-            "model aliases in $live moved to the current ones (haiku -> glm-4.5-air, sonnet -> glm-5.3, model -> glm-5.3)"
+            "model aliases in $live moved to the current ones (haiku -> glm-4.5-air, sonnet -> glm-5.3)"
+        }
+        if (Move-AIMainModel $lj) {
+            $liveChanged = $true
+            "main model of $live moved from env ANTHROPIC_MODEL to the top-level 'model' key (the env pin silenced a mid-session /model switch)"
         }
         $liveKeys = @(Add-AIGatewayEnvKeys $lj)
         if ($liveKeys.Count) {

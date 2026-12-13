@@ -170,6 +170,16 @@ if ($Mode -eq 'hapy') {
     foreach ($k in $gwEnv.Keys) {
         $j.env | Add-Member -NotePropertyName $k -NotePropertyValue $gwEnv[$k] -Force
     }
+    # the main model is the top-level 'model' key now (the template no longer
+    # ships the ANTHROPIC_MODEL env pin - it silenced a mid-session /model
+    # switch, anthropics/claude-code#66100). Project settings beat user
+    # settings for the whole key: the override carries it too, or the project
+    # session would fall back to the Claude default and ask the gateway for
+    # a model id it does not know. -Force like the env keys: the mode switch
+    # is the managed path, a hand-set project model is replaced by it
+    if ($hj.PSObject.Properties['model']) {
+        $j | Add-Member -NotePropertyName model -NotePropertyValue ([string]$hj.model) -Force
+    }
     # model rows that need behavesAs to work behind the gateway (gpt-*: the
     # gateway rejects the role:"system" entries Claude Code sends for an
     # unknown model id). The project picker ADDS rows to the global one - the

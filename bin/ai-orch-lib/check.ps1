@@ -89,6 +89,11 @@ if (Test-Path $liveF) {
         $slots = @()
         foreach ($k in $slotNames.Keys) {
             if ($lj.env.PSObject.Properties[$k]) { $slots += ($slotNames[$k] + '=' + [string]$lj.env.$k) }
+            elseif ($k -eq 'ANTHROPIC_MODEL' -and $lj.PSObject.Properties['model']) {
+                # the main model lives in the top-level 'model' key now - the
+                # env key is gone from the template
+                $slots += ('model=' + [string]$lj.model)
+            }
         }
         # the chain may be overridden in the env block of the live file - the
         # terminal that runs the check usually does not carry it
