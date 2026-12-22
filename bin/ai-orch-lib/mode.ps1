@@ -41,10 +41,10 @@ $live = Join-Path $dir 'settings.json'
 # to the API verbatim, where aliases 404 - real ids only. Refresh these when
 # the default Claude generation moves on.
 $script:NativeSlots = @{
-    'ANTHROPIC_MODEL'                = 'claude-opus-5-5'
+    'ANTHROPIC_MODEL'                = 'claude-opus-5-6'
     'ANTHROPIC_DEFAULT_HAIKU_MODEL'  = 'claude-haiku-5-5'
     'ANTHROPIC_DEFAULT_SONNET_MODEL' = 'claude-sonnet-5-5'
-    'ANTHROPIC_DEFAULT_OPUS_MODEL'   = 'claude-opus-5-5'
+    'ANTHROPIC_DEFAULT_OPUS_MODEL'   = 'claude-opus-5-6'
 }
 # subscriptions without Opus (or a new generation out) can pin another id:
 # AI_ORCH_NATIVE_MODEL replaces the main model (and the 'model' key)
